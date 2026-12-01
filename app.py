@@ -57,12 +57,12 @@ class Event(BaseModel):
     batch_id: str = Field(min_length=1,max_length=200)
     task_id: str = Field(min_length=1,max_length=250)
     attempt_id: str = Field(min_length=1,max_length=150)
-    kind: Literal["new","rework"]
+    kind: Literal["new","rework","unknown"]
     clips: int = Field(ge=0,le=10000,strict=True)
     edited_clips: int = Field(default=0,ge=0,le=10000,strict=True)
     error_clips: int = Field(default=0,ge=0,le=10000,strict=True)
-    rework_seconds: float = Field(default=0,ge=0,le=604800)
-    video_seconds: float = Field(default=0,ge=0,le=604800)
+    rework_seconds: float | None = Field(default=None,ge=0,le=604800)
+    video_seconds: float | None = Field(default=None,ge=0,le=604800)
     submitted_at: AwareDatetime
 
 class Batch(BaseModel):
@@ -109,11 +109,11 @@ def progress(request: Request, day: date | None = None, username: str = Depends(
     try:
         rows = list(request.app.state.events.aggregate([
             {"$match":{"username":username,"day":day.isoformat()}},
-            {"$group":{"_id":"$kind","tasks":{"$sum":1},**{k:{"$sum":"$"+k} for k in ("clips","edited_clips","error_clips","rework_seconds","video_seconds")}}}
+            {"$group":{"_id":"$kind","tasks":{"$sum":1},"unknown_rework_duration":{"$sum":{"$cond":[{"$eq":["$rework_seconds",None]},1,0]}},"unknown_video_duration":{"$sum":{"$cond":[{"$eq":["$video_seconds",None]},1,0]}},**{k:{"$sum":"$"+k} for k in ("clips","edited_clips","error_clips","rework_seconds","video_seconds")}}}
         ]))
     except PyMongoError:
         raise HTTPException(503,"Database temporarily unavailable; retry")
-    totals = {kind:{k:0 for k in ("tasks","clips","edited_clips","error_clips","rework_seconds","video_seconds")} for kind in ("new","rework")}
+    totals = {kind:{k:0 for k in ("tasks","clips","edited_clips","error_clips","rework_seconds","video_seconds")} for kind in ("new","rework","unknown")}
     for row in rows:
         totals[row.pop("_id")] = row
     return {"success":True,"username":username,"day":day.isoformat(),"totals":totals}

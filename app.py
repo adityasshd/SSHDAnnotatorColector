@@ -21,7 +21,10 @@ async def lifespan(app):
     app.state.tokens = {hashlib.sha256(v.encode()).digest(): k for k,v in tokens.items()}
     client = MongoClient(os.environ["MONGODB_URI"], maxPoolSize=5, minPoolSize=0, serverSelectionTimeoutMS=8000, connectTimeoutMS=8000, socketTimeoutMS=15000, retryWrites=True)
     app.state.client = client
-    app.state.events = client[os.getenv("MONGODB_DB","Slicer_Analytics")]["annotator_submission_events"].with_options(write_concern=WriteConcern(w="majority", wtimeout=10000))
+    database = client[os.getenv("MONGODB_DB","Slicer_Analytics")]
+    write_concern = WriteConcern(w="majority", wtimeout=10000)
+    app.state.events = database["annotator_submission_events"].with_options(write_concern=write_concern)
+    app.state.clip_edits = database["annotator_clip_edits"].with_options(write_concern=write_concern)
     app.state.index_ready = False
     try:
         yield
@@ -68,6 +71,57 @@ class Event(BaseModel):
 class Batch(BaseModel):
     model_config = ConfigDict(extra="forbid")
     events: list[Event] = Field(min_length=1,max_length=100)
+
+
+class ClipEdit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    clip_key: str = Field(min_length=4, max_length=207, pattern=r"^(id:.+|number:[0-9]+)$")
+    caption_hash: str = Field(pattern=r"^[0-9a-f]{16}$")
+    edited: bool = Field(default=False, strict=True)
+
+
+class ClipEditBatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    task_key: str = Field(min_length=6, max_length=259, pattern=r"^(assigned:[\w-]+_task_[0-9]+|task:.+)$")
+    clips: list[ClipEdit] = Field(min_length=1, max_length=100)
+
+
+@app.post("/api/annotator/clip-edits")
+def clip_edits(batch: ClipEditBatch, request: Request, username: str = Depends(identity)):
+    collection = request.app.state.clip_edits
+    observations = {}
+    writes = []
+    for clip in batch.clips:
+        if clip.clip_key in observations:
+            raise HTTPException(422, "Repeated clip key")
+        key = [username, batch.task_key, clip.clip_key, clip.caption_hash]
+        mark_id = hashlib.sha256(json.dumps(key, separators=(",", ":")).encode()).hexdigest()
+        observations[clip.clip_key] = mark_id
+        if clip.edited:
+            mark = {
+                "username": username,
+                "task_key": batch.task_key,
+                "clip_key": clip.clip_key,
+                "caption_hash": clip.caption_hash,
+                "recorded_at": datetime.now(timezone.utc),
+            }
+            writes.append(UpdateOne({"_id": mark_id}, {"$setOnInsert": mark}, upsert=True))
+    try:
+        if writes:
+            collection.bulk_write(writes, ordered=False)
+        found = {
+            mark["_id"]
+            for mark in collection.find({"_id": {"$in": list(observations.values())}}, {"_id": 1})
+        }
+    except PyMongoError:
+        raise HTTPException(503, "Database temporarily unavailable; retry")
+    return {
+        "success": True,
+        "username": username,
+        "task_key": batch.task_key,
+        "edited_clip_keys": [clip_key for clip_key, mark_id in observations.items() if mark_id in found],
+    }
+
 
 @app.get("/")
 @app.get("/health")
@@ -117,3 +171,4 @@ def progress(request: Request, day: date | None = None, username: str = Depends(
     for row in rows:
         totals[row.pop("_id")] = row
     return {"success":True,"username":username,"day":day.isoformat(),"totals":totals}
+

@@ -22,6 +22,7 @@ async def lifespan(app):
     client = MongoClient(os.environ["MONGODB_URI"], maxPoolSize=5, minPoolSize=0, serverSelectionTimeoutMS=8000, connectTimeoutMS=8000, socketTimeoutMS=15000, retryWrites=True)
     app.state.client = client
     app.state.events = client[os.getenv("MONGODB_DB","Slicer_Analytics")]["annotator_submission_events"].with_options(write_concern=WriteConcern(w="majority", wtimeout=10000))
+    app.state.index_ready = False
     try:
         yield
     finally:
@@ -91,7 +92,9 @@ def sync(batch: Batch, request: Request, username: str = Depends(identity)):
         doc["received_at"] = datetime.now(timezone.utc)
         docs.append(doc)
     try:
-        collection.create_index([("username",1),("day",1)],name="user_day")
+        if not request.app.state.index_ready:
+            collection.create_index([("username",1),("day",1)],name="user_day")
+            request.app.state.index_ready = True
         collection.bulk_write([UpdateOne({"_id":d["_id"]},{"$setOnInsert":{k:v for k,v in d.items() if k!="_id"}},upsert=True) for d in docs],ordered=False)
         stored = {d["_id"]:d["payload_hash"] for d in collection.find({"_id":{"$in":[d["_id"] for d in docs]}},{"payload_hash":1})}
     except PyMongoError:
